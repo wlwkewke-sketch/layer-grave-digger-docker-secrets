@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "layer-grave-digger"
+version = "0.1.0"
+description = "Find secrets hidden in deleted container image layers and image history"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "kayal-cyber" }]
+keywords = ["security", "pentest", "docker", "devsecops", "secrets", "cli"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/kayal-cyber/layer-grave-digger-docker-secrets"
+Repository = "https://github.com/kayal-cyber/layer-grave-digger-docker-secrets"
+
+[project.scripts]
+layer-grave-digger = "layer_grave_digger.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/layer_grave_digger"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
