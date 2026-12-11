@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
+from layer_grave_digger import _safe_json as safe_json
 from layer_grave_digger import detectors
 
 MAX_JSON_BYTES = 10 * 1024 * 1024
@@ -134,7 +135,7 @@ def _read_json_file(path: Path, what: str, require_object: bool = True):
     if len(data) > MAX_JSON_BYTES:
         raise InputError(f"{what} is too large to be metadata ({len(data)} bytes)")
     try:
-        parsed = json.loads(data.decode("utf-8"))
+        parsed = safe_json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise InputError(f"{what} is not valid JSON: {exc}") from exc
     if require_object and not isinstance(parsed, dict):
@@ -188,7 +189,7 @@ def _peek_json_member(path: Path, raw_name: str | None):
             data = handle.read(MAX_JSON_BYTES + 1)
             if len(data) > MAX_JSON_BYTES:
                 return None
-            return json.loads(data.decode("utf-8"))
+            return safe_json.loads(data.decode("utf-8"))
     except (
         tarfile.TarError,
         OSError,
@@ -413,7 +414,7 @@ def _read_json_bytes(data: bytes, what: str) -> dict:
     if len(data) > MAX_JSON_BYTES:
         raise InputError(f"{what} is too large to be metadata ({len(data)} bytes)")
     try:
-        parsed = json.loads(data.decode("utf-8"))
+        parsed = safe_json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise InputError(f"{what} is not valid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -554,7 +555,7 @@ def _load_legacy_tar(
         if len(raw_bytes) > MAX_JSON_BYTES:
             raise InputError("manifest.json is too large to be metadata")
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = safe_json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise InputError(f"manifest.json is not valid JSON: {exc}") from exc
         if not isinstance(parsed, list) or not parsed:
