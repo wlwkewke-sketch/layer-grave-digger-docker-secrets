@@ -24,6 +24,7 @@ from layer_grave_digger import detectors
 MAX_JSON_BYTES = 10 * 1024 * 1024
 MAX_LAYER_MEMBERS = 200_000
 _DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
+_DIGEST_HEX_LENGTHS = {"sha256": 64, "sha384": 96, "sha512": 128}
 
 
 class InputError(ValueError):
@@ -143,13 +144,38 @@ def _read_json_file(path: Path, what: str, require_object: bool = True):
     return parsed
 
 
-def _repo_tag(entry) -> str | None:
+def _repo_tags(entry) -> list[str]:
     if not isinstance(entry, dict):
-        return None
+        return []
     tags = entry.get("RepoTags")
-    if isinstance(tags, list) and tags and isinstance(tags[0], str):
-        return tags[0]
-    return None
+    if isinstance(tags, list):
+        return [tag for tag in tags if isinstance(tag, str)]
+    return []
+
+
+def _is_attestation_entry(entry) -> bool:
+    """True for an OCI index entry that is not an image manifest.
+
+    BuildKit/buildx pushes provenance and SBOM attestations into the
+    same index as the platform images, marked with the
+    attestation-manifest reference type and an unknown/unknown
+    platform. Scanning one of those instead of the image reports the
+    wrong layers.
+    """
+    if not isinstance(entry, dict):
+        return False
+    annotations = entry.get("annotations")
+    if (
+        isinstance(annotations, dict)
+        and annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+    ):
+        return True
+    platform = entry.get("platform")
+    return (
+        isinstance(platform, dict)
+        and platform.get("architecture") == "unknown"
+        and platform.get("os") == "unknown"
+    )
 
 
 def _common_tar_prefix(names: list[str]) -> str:
@@ -501,18 +527,29 @@ def _apply_config(image: ImageData, config: dict | None, config_label: str) -> N
 
 
 def _select_manifest_entry(
-    entries: list, names: list[str | None], requested: str | None
+    entries: list, names: list[str | list[str] | None], requested: str | None
 ) -> int:
     if not entries:
         raise InputError("image manifest lists no images")
     if requested:
         for idx, name in enumerate(names):
-            if name == requested:
+            if name == requested or (
+                isinstance(name, (list, tuple)) and requested in name
+            ):
                 return idx
-        available = ", ".join(n for n in names if n) or "(unnamed)"
+        available_parts: list[str] = []
+        for name in names:
+            if isinstance(name, (list, tuple)):
+                available_parts.extend(tag for tag in name if isinstance(tag, str))
+            elif isinstance(name, str):
+                available_parts.append(name)
+        available = ", ".join(available_parts) or "(unnamed)"
         raise InputError(
             f"image {requested!r} not found; available images: {available}"
         )
+    for idx, entry in enumerate(entries):
+        if not _is_attestation_entry(entry):
+            return idx
     return 0
 
 
@@ -560,7 +597,7 @@ def _load_legacy_tar(
             raise InputError(f"manifest.json is not valid JSON: {exc}") from exc
         if not isinstance(parsed, list) or not parsed:
             raise InputError("manifest.json does not list any images")
-        tags = [_repo_tag(entry) for entry in parsed]
+        tags = [_repo_tags(entry) for entry in parsed]
         choice = _select_manifest_entry(parsed, tags, opts.requested_image)  # type: ignore[arg-type]
         entry = parsed[choice]
         if not isinstance(entry, dict):
@@ -588,7 +625,10 @@ def _load_legacy_tar(
         image = ImageData(
             input_path=str(path),
             detected_format="docker save tarball (legacy layout)",
-            image_name=tags[choice] if choice < len(tags) else None,
+            image_name=(
+                opts.requested_image
+                or (tags[choice][0] if choice < len(tags) and tags[choice] else None)
+            ),
         )
         for idx, layer_path in enumerate(layer_paths):
             member_name = names.get(_normalize_member_name(str(layer_path)) or "")
@@ -649,7 +689,7 @@ def _load_legacy_dir(path: Path, opts: _LoaderOptions) -> ImageData:
         raise InputError(f"manifest.json is not readable JSON: {exc}") from exc
     if not isinstance(parsed, list) or not parsed:
         raise InputError("manifest.json does not list any images")
-    tags = [_repo_tag(entry) for entry in parsed]
+    tags = [_repo_tags(entry) for entry in parsed]
     choice = _select_manifest_entry(parsed, tags, opts.requested_image)  # type: ignore[arg-type]
     entry = parsed[choice]
     if not isinstance(entry, dict):
@@ -675,7 +715,10 @@ def _load_legacy_dir(path: Path, opts: _LoaderOptions) -> ImageData:
     image = ImageData(
         input_path=str(path),
         detected_format="docker save folder (legacy layout)",
-        image_name=tags[choice] if choice < len(tags) else None,
+        image_name=(
+            opts.requested_image
+            or (tags[choice][0] if choice < len(tags) and tags[choice] else None)
+        ),
     )
     for idx, layer_path in enumerate(layer_paths):
         digest = diff_ids[idx] if idx < len(diff_ids) else str(layer_path)
@@ -713,7 +756,8 @@ def _load_legacy_dir(path: Path, opts: _LoaderOptions) -> ImageData:
 def _first_manifest_entry(entries: list, requested: str | None) -> dict:
     """A usable manifest entry from a (possibly nested) OCI index.
     Matches the requested ref name when present, else takes the first
-    entry that has a digest (one platform image, as with docker save)."""
+    entry that has a digest (one platform image, as with docker save),
+    skipping attestation entries when an image entry is available."""
     if requested:
         for entry in entries:
             if not isinstance(entry, dict):
@@ -724,6 +768,13 @@ def _first_manifest_entry(entries: list, requested: str | None) -> dict:
                 and annotations.get("org.opencontainers.image.ref.name") == requested
             ):
                 return entry
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("digest"), str)
+            and not _is_attestation_entry(entry)
+        ):
+            return entry
     for entry in entries:
         if isinstance(entry, dict) and isinstance(entry.get("digest"), str):
             return entry
@@ -760,7 +811,7 @@ def _load_oci_dir(path: Path, opts: _LoaderOptions) -> ImageData:
     entry = _oci_manifest_choice(index, opts.requested_image)
     manifest = _read_blob_json(entry["digest"], path, None, "OCI manifest", "")
     if manifest is None:
-        raise InputError(f"OCI manifest blob {entry['digest']} is missing (blobs/sha256/)")
+        raise InputError(f"OCI manifest blob {entry['digest']} is missing")
     return _finish_oci(path, manifest, entry, opts, blob_root=path, tar_file=None)
 
 
@@ -867,16 +918,39 @@ def _read_blob_json(
         cleanup()
 
 
+def _parse_blob_digest(digest: str) -> tuple[str, str]:
+    """(algorithm, lowercase hex) for an OCI digest.
+
+    The layout spec allows any registered algorithm
+    (``<algorithm>:<hex>``), not only sha256. A bare 64-hex value is
+    read as sha256 for older layouts that omitted the prefix.
+    """
+    if ":" in digest:
+        algorithm, hexpart = digest.split(":", 1)
+        algorithm = algorithm.lower()
+        expected = _DIGEST_HEX_LENGTHS.get(algorithm)
+        if (
+            expected is None
+            or len(hexpart) != expected
+            or re.fullmatch(r"[0-9a-fA-F]+", hexpart) is None
+        ):
+            raise InputError(
+                f"unsafe or malformed blob digest in OCI layout: {digest!r}"
+            )
+        return algorithm, hexpart.lower()
+    if _DIGEST_RE.fullmatch(digest) is None:
+        raise InputError(f"unsafe or malformed blob digest in OCI layout: {digest!r}")
+    return "sha256", digest.lower()
+
+
 def _open_blob(
     digest: str,
     blob_root: Path | None,
     tar_file: tarfile.TarFile | None,
     tar_prefix: str = "",
 ) -> tuple[IO[bytes], object]:
-    hexpart = digest.split(":", 1)[-1]
-    if not _DIGEST_RE.fullmatch(hexpart):
-        raise InputError(f"unsafe or malformed blob digest in OCI layout: {digest!r}")
-    member_name = f"blobs/sha256/{hexpart.lower()}"
+    algorithm, hexpart = _parse_blob_digest(digest)
+    member_name = f"blobs/{algorithm}/{hexpart}"
     if tar_file is not None:
         candidates = []
         if tar_prefix:
@@ -897,11 +971,9 @@ def _open_blob(
             raise InputError(f"OCI blob {digest} cannot be read")
         return handle, lambda: None
     assert blob_root is not None
-    blob_path = _contained_path(
-        blob_root, blob_root / "blobs" / "sha256" / hexpart.lower()
-    )
+    blob_path = _contained_path(blob_root, blob_root / "blobs" / algorithm / hexpart)
     if blob_path is None or not blob_path.is_file():
-        raise InputError(f"OCI blob {digest} is missing (blobs/sha256/)")
+        raise InputError(f"OCI blob {digest} is missing (blobs/{algorithm}/)")
     handle = open(blob_path, "rb")
     return handle, handle.close
 
@@ -1047,7 +1119,7 @@ def detect_and_load(
             if not (path / "index.json").is_file():
                 raise InputError(
                     "OCI layout folder is missing index.json; "
-                    "expected index.json plus blobs/sha256/<digest>"
+                    "expected index.json plus blobs/<algorithm>/<digest>"
                 )
             return _load_oci_dir(path, opts)
         if (path / "manifest.json").is_file():
